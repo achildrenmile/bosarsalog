@@ -1,4 +1,5 @@
 import { createContext, useContext, useState, useCallback, type ReactNode } from 'react';
+import { disconnectSocket } from '../services/socket';
 
 interface Admin {
   id: number;
@@ -40,6 +41,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const logout = useCallback(() => {
+    disconnectSocket();
     setToken(null);
     setAdmin(null);
     localStorage.removeItem('token');

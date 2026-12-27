@@ -1,6 +1,6 @@
 export async function getOrCreateOperator(callsign: string, existing: any, extras?: { name?: string; qth?: string }): Promise<any> {
   if (existing) return existing;
-  if (!callsign || callsign.length < 3) return null;
+  if (!callsign || callsign.length < 3) throw new Error('Rufzeichen zu kurz.');
   try {
     return await apiFetch('/api/v1/operators', {
       method: 'POST',
@@ -9,9 +9,10 @@ export async function getOrCreateOperator(callsign: string, existing: any, extra
   } catch (err: any) {
     if (err.message?.includes('existiert')) {
       const results = await apiFetch(`/api/v1/operators?q=${encodeURIComponent(callsign)}`);
-      return results.find((o: any) => o.callsign === callsign.toUpperCase()) || results[0] || null;
+      const match = results.find((o: any) => o.callsign === callsign.toUpperCase());
+      if (match) return match;
     }
-    return null;
+    throw err;
   }
 }
 
