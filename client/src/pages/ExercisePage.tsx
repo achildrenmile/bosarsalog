@@ -14,6 +14,10 @@ interface Stats {
   perRepeater: { short_name: string; count: number }[];
 }
 
+// The same report can arrive twice, by live event and by reload
+const upsertReport = (reports: any[], report: any) =>
+  reports.some(r => r.id === report.id) ? reports.map(r => r.id === report.id ? report : r) : [report, ...reports];
+
 export default function ExercisePage() {
   const { id } = useParams<{ id: string }>();
   const { admin } = useAuth();
@@ -29,6 +33,8 @@ export default function ExercisePage() {
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
   const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const socketRef = useRef(getSocket());
+  const [live, setLive] = useState(true);
+  const changeCount = useRef(0);
 
   const refreshStats = useCallback(async () => {
     if (!id) return;
@@ -52,45 +58,81 @@ export default function ExercisePage() {
     refreshStats();
   }, [id, refreshStats]);
 
+  // Fetch everything again, e.g. what was missed while offline
+  const reloadReports = useCallback(async () => {
+    if (!id) return;
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const before = changeCount.current;
+        const data = await apiFetch(`/api/v1/exercises/${id}`);
+        // A report changed while loading, so this answer may already be outdated
+        if (before !== changeCount.current && attempt < 2) continue;
+        setExercise(data);
+        setReports(data.reports || []);
+        break;
+      }
+    } catch {}
+    refreshStats();
+  }, [id, refreshStats]);
+
   useEffect(() => {
     if (!id) return;
     const socket = socketRef.current;
-    socket.emit('join_exercise', { exercise_id: id });
+    const join = () => {
+      setLive(true);
+      socket.emit('join_exercise', { exercise_id: id });
+    };
+    // The server forgets the room on every disconnect, so join again and catch up
+    const handleConnect = () => { join(); reloadReports(); };
+    const handleOffline = () => setLive(false);
+    if (socket.connected) join();
+    socket.on('connect', handleConnect);
+    socket.on('disconnect', handleOffline);
+    socket.on('connect_error', handleOffline);
 
     socket.on('report_created', (data: any) => {
-      setReports(prev => [data, ...prev]);
+      changeCount.current++;
+      setReports(prev => upsertReport(prev, data));
       refreshStats();
     });
     socket.on('report_updated', (data: any) => {
+      changeCount.current++;
       setReports(prev => prev.map(r => r.id === data.id ? data : r));
       refreshStats();
     });
     socket.on('report_deleted', (data: any) => {
+      changeCount.current++;
       setReports(prev => prev.filter(r => r.id !== data.report_id));
       refreshStats();
     });
 
     return () => {
       socket.emit('leave_exercise', { exercise_id: id });
+      socket.off('connect', handleConnect);
+      socket.off('disconnect', handleOffline);
+      socket.off('connect_error', handleOffline);
       socket.off('report_created');
       socket.off('report_updated');
       socket.off('report_deleted');
     };
-  }, [id, refreshStats]);
+  }, [id, refreshStats, reloadReports]);
 
   const handleReportCreated = useCallback((report: any) => {
-    setReports(prev => [report, ...prev]);
+    changeCount.current++;
+    setReports(prev => upsertReport(prev, report));
     socketRef.current.emit('report_created', { ...report, exercise_id: id! });
     refreshStats();
   }, [id, refreshStats]);
 
   const handleReportUpdated = useCallback((report: any) => {
+    changeCount.current++;
     setReports(prev => prev.map(r => r.id === report.id ? report : r));
     socketRef.current.emit('report_updated', { ...report, exercise_id: id! });
     refreshStats();
   }, [id, refreshStats]);
 
   const handleReportDeleted = useCallback((reportId: number) => {
+    changeCount.current++;
     setReports(prev => prev.filter(r => r.id !== reportId));
     socketRef.current.emit('report_deleted', { report_id: reportId, exercise_id: id! });
     refreshStats();
@@ -154,6 +196,12 @@ export default function ExercisePage() {
         </div>
       </div>
 
+      {!live && (
+        <p role="status" className="bg-amber-100 text-amber-900 rounded px-3 py-2 text-sm">
+          Keine Live-Verbindung. Einträge der anderen erscheinen, sobald die Verbindung wieder steht.
+        </p>
+      )}
+
       <RunningTotals stats={stats} />
 
       {oeLinkEnabled && (
@@ -200,7 +248,8 @@ export default function ExercisePage() {
           onClose={() => setShowImport(false)}
           onImported={(importedReports) => {
             for (const report of importedReports) {
-              setReports(prev => [report, ...prev]);
+              changeCount.current++;
+              setReports(prev => upsertReport(prev, report));
               socketRef.current.emit('report_created', { ...report, exercise_id: id! });
             }
             refreshStats();

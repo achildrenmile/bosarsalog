@@ -4,8 +4,8 @@ let socket: Socket | null = null;
 
 export function getSocket(): Socket {
   if (!socket) {
-    const token = localStorage.getItem('token');
-    socket = io('/', { auth: { token } });
+    // Read the token on every (re)connect, it may have been renewed since
+    socket = io('/', { auth: cb => cb({ token: localStorage.getItem('token') }) });
   }
   return socket;
 }

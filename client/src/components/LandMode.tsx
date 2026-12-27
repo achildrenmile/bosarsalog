@@ -1,6 +1,8 @@
 import { useState, useEffect, useRef, type FormEvent } from 'react';
 import { apiFetch, getOrCreateOperator } from '../services/api';
 import { getSocket } from '../services/socket';
+import { parseRapport, saveErrorMessage } from '../services/reportEntry';
+import { useReportSubmit } from '../hooks/useReportSubmit';
 import CallsignInput, { type CallsignInputRef } from './CallsignInput';
 
 const BUNDESLAND_NAMES: Record<string, string> = {
@@ -46,6 +48,8 @@ interface EntryForm {
   suffix?: string;
 }
 
+const SAVE_TIMEOUT_MS = 15000;
+
 const SUFFIXES = ['/m', '/p', '/am', '/mm'] as const;
 
 export default function LandMode({ exerciseId, repeaters, reports, simplexBezirke, simplexBlCodes, onReportCreated, onReportUpdated, onReportDeleted }: Props) {
@@ -58,7 +62,7 @@ export default function LandMode({ exerciseId, repeaters, reports, simplexBezirk
 
   // Load bezirke + OP callsigns
   useEffect(() => {
-    Promise.all([
+    const load = () => Promise.all([
       apiFetch('/api/v1/reference/bezirke'),
       apiFetch(`/api/v1/exercises/${exerciseId}/repeaters`),
     ]).then(([bz, exReps]) => {
@@ -71,14 +75,19 @@ export default function LandMode({ exerciseId, repeaters, reports, simplexBezirk
       }
       setOpCallsigns(ops);
     }).catch(() => {});
+    load();
 
     const socket = getSocket();
+    socket.on('connect', load);
     const handleOpCallsignUpdated = (data: { exercise_id: string; repeater_id: number; operator_callsign: string }) => {
       if (data.exercise_id !== exerciseId) return;
       setOpCallsigns(prev => ({ ...prev, [data.repeater_id]: data.operator_callsign || '' }));
     };
     socket.on('op_callsign_updated', handleOpCallsignUpdated);
-    return () => { socket.off('op_callsign_updated', handleOpCallsignUpdated); };
+    return () => {
+      socket.off('connect', load);
+      socket.off('op_callsign_updated', handleOpCallsignUpdated);
+    };
   }, [exerciseId]);
 
   // Group repeaters by Bundesland — exclude linked repeaters (those belong to BundMode)
@@ -126,46 +135,33 @@ export default function LandMode({ exerciseId, repeaters, reports, simplexBezirk
     getSocket().emit('op_callsign_updated', { exercise_id: exerciseId, repeater_id: repeaterId, operator_callsign: val });
   };
 
-  const parseRapport = (raw: string) => {
-    const match = raw.match(/^(\d)\/(\d)(.*)$/);
-    if (!match) return { readability: null, strength: null, db_over_s9: null };
-    return {
-      readability: parseInt(match[1]),
-      strength: parseInt(match[2]),
-      db_over_s9: match[3]?.trim() || null,
-    };
-  };
-
   const handleBezirkSubmit = async (bezirkCode: string, repeaterId: number, form: EntryForm) => {
-    try {
-      const operator = await getOrCreateOperator(form.callsign, form.operator, { name: form.opName, qth: form.opQth });
-      if (!operator) return;
+    const parsed = parseRapport(form.rapport);
+    const operator = await getOrCreateOperator(form.callsign, form.operator, { name: form.opName, qth: form.opQth });
 
-      // Patch name/QTH if user filled them in and they differ from what's stored
-      if (operator.id && (form.opName || form.opQth)) {
-        const patch: any = {};
-        if (form.opName && form.opName !== (operator.name || '')) patch.name = form.opName;
-        if (form.opQth && form.opQth !== (operator.qth || '')) patch.qth = form.opQth;
-        if (Object.keys(patch).length > 0) {
-          await apiFetch(`/api/v1/operators/${operator.id}`, { method: 'PATCH', body: JSON.stringify(patch) });
-        }
+    // Patch name/QTH if user filled them in and they differ from what's stored
+    if (operator.id && (form.opName || form.opQth)) {
+      const patch: any = {};
+      if (form.opName && form.opName !== (operator.name || '')) patch.name = form.opName;
+      if (form.opQth && form.opQth !== (operator.qth || '')) patch.qth = form.opQth;
+      if (Object.keys(patch).length > 0) {
+        await apiFetch(`/api/v1/operators/${operator.id}`, { method: 'PATCH', body: JSON.stringify(patch) });
       }
+    }
 
-      const parsed = parseRapport(form.rapport);
-
-      const report = await apiFetch(`/api/v1/exercises/${exerciseId}/reports`, {
-        method: 'POST',
-        body: JSON.stringify({
-          operator_id: operator.id,
-          repeater_id: repeaterId,
-          ...parsed,
-          notes: form.notes || null,
-          bezirk_code: (bezirkCode && bezirkCode !== '??') ? bezirkCode : null,
-          suffix: form.suffix || null,
-        }),
-      });
-      onReportCreated(report);
-    } catch {}
+    const report = await apiFetch(`/api/v1/exercises/${exerciseId}/reports`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(SAVE_TIMEOUT_MS),
+      body: JSON.stringify({
+        operator_id: operator.id,
+        repeater_id: repeaterId,
+        ...parsed,
+        notes: form.notes || null,
+        bezirk_code: (bezirkCode && bezirkCode !== '??') ? bezirkCode : null,
+        suffix: form.suffix || null,
+      }),
+    });
+    onReportCreated(report);
   };
 
   const handleEdit = (report: any) => {
@@ -184,8 +180,8 @@ export default function LandMode({ exerciseId, repeaters, reports, simplexBezirk
 
   const handleUpdate = async () => {
     if (!editingId) return;
-    const parsed = parseRapport(editForm.rapport);
     try {
+      const parsed = parseRapport(editForm.rapport);
       // Save operator name/qth if changed
       if (editForm.operator?.id) {
         const nameChanged = (editForm.opName || '') !== (editForm.operator.name || '');
@@ -209,7 +205,9 @@ export default function LandMode({ exerciseId, repeaters, reports, simplexBezirk
       if (editForm.opQth !== undefined) updated.operator_qth = editForm.opQth || null;
       onReportUpdated(updated);
       setEditingId(null);
-    } catch {}
+    } catch (err) {
+      alert(`Nicht gespeichert: ${saveErrorMessage(err)}`);
+    }
   };
 
   const handleMoveToBezirk = async (reportId: number, newBezirkCode: string | null) => {
@@ -219,7 +217,9 @@ export default function LandMode({ exerciseId, repeaters, reports, simplexBezirk
         body: JSON.stringify({ bezirk_code: newBezirkCode }),
       });
       onReportUpdated(updated);
-    } catch {}
+    } catch (err) {
+      alert(`Nicht gespeichert: ${saveErrorMessage(err)}`);
+    }
   };
 
   const handleDelete = async (reportId: number) => {
@@ -227,7 +227,9 @@ export default function LandMode({ exerciseId, repeaters, reports, simplexBezirk
     try {
       await apiFetch(`/api/v1/exercises/${exerciseId}/reports/${reportId}`, { method: 'DELETE' });
       onReportDeleted(reportId);
-    } catch {}
+    } catch (err) {
+      alert(`Nicht gelöscht: ${saveErrorMessage(err)}`);
+    }
   };
 
   const renderRepeaterCard = (rep: any) => {
@@ -462,7 +464,7 @@ interface BezirkRowProps {
   reports: any[];
   repeaterId: number;
   availableBezirke: any[];
-  onSubmit: (form: EntryForm) => void;
+  onSubmit: (form: EntryForm) => Promise<void>;
   onEdit: (report: any) => void;
   onDelete: (id: number) => void;
   onMoveToBezirk: (reportId: number, bezirkCode: string | null) => void;
@@ -481,13 +483,15 @@ function BezirkRow({ bezirk, reports, repeaterId, availableBezirke, onSubmit, on
   const [dragOver, setDragOver] = useState(false);
   const callsignRef = useRef<CallsignInputRef>(null);
   const rapportRef = useRef<HTMLInputElement>(null);
+  const { saving, error, submit } = useReportSubmit();
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     if (!form.callsign && !form.operator) return;
-    onSubmit(form);
-    setForm({ callsign: '', operator: null, rapport: '5/9', notes: '', opName: '', opQth: '', bezirkCode: '', suffix: '' });
-    setTimeout(() => callsignRef.current?.focus(), 50);
+    submit(() => onSubmit(form), () => {
+      setForm({ callsign: '', operator: null, rapport: '5/9', notes: '', opName: '', opQth: '', bezirkCode: '', suffix: '' });
+      setTimeout(() => callsignRef.current?.focus(), 50);
+    });
   };
 
   const handleDrop = (e: React.DragEvent) => {
@@ -581,7 +585,8 @@ function BezirkRow({ bezirk, reports, repeaterId, availableBezirke, onSubmit, on
         </table>
       )}
 
-      <form onSubmit={handleSubmit} className="flex items-center gap-1">
+      <form onSubmit={handleSubmit}>
+        <fieldset disabled={saving} className="flex items-center gap-1 min-w-0">
         <CallsignInput
           ref={callsignRef}
           value={form.callsign}
@@ -646,6 +651,8 @@ function BezirkRow({ bezirk, reports, repeaterId, availableBezirke, onSubmit, on
         <button type="submit" title="Rapport speichern (Enter)" className="bg-[#c8102e] hover:bg-[#a00d24] text-white px-2 py-0.5 rounded text-xs flex-shrink-0">
           + ↵
         </button>
+        </fieldset>
+        {error && <p role="alert" className="mt-1 text-xs font-semibold text-red-700">{error}</p>}
       </form>
     </div>
   );
@@ -654,7 +661,7 @@ function BezirkRow({ bezirk, reports, repeaterId, availableBezirke, onSubmit, on
 interface FlatReportRowProps {
   reports: any[];
   repeaterId: number;
-  onSubmit: (form: EntryForm) => void;
+  onSubmit: (form: EntryForm) => Promise<void>;
   onEdit: (report: any) => void;
   onDelete: (id: number) => void;
   editingId: number | null;
@@ -668,13 +675,15 @@ function FlatReportRow({ reports, repeaterId, onSubmit, onEdit, onDelete, editin
   const [form, setForm] = useState<EntryForm>({ callsign: '', operator: null, rapport: '5/9', notes: '', opName: '', opQth: '', bezirkCode: '' });
   const callsignRef = useRef<CallsignInputRef>(null);
   const rapportRef = useRef<HTMLInputElement>(null);
+  const { saving, error, submit } = useReportSubmit();
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     if (!form.callsign && !form.operator) return;
-    onSubmit(form);
-    setForm({ callsign: '', operator: null, rapport: '5/9', notes: '', opName: '', opQth: '', bezirkCode: '' });
-    setTimeout(() => callsignRef.current?.focus(), 50);
+    submit(() => onSubmit(form), () => {
+      setForm({ callsign: '', operator: null, rapport: '5/9', notes: '', opName: '', opQth: '', bezirkCode: '' });
+      setTimeout(() => callsignRef.current?.focus(), 50);
+    });
   };
 
   const saveOperatorField = (field: 'name' | 'qth', value: string) => {
@@ -731,7 +740,8 @@ function FlatReportRow({ reports, repeaterId, onSubmit, onEdit, onDelete, editin
         </table>
       )}
 
-      <form onSubmit={handleSubmit} className="flex items-center gap-1">
+      <form onSubmit={handleSubmit}>
+        <fieldset disabled={saving} className="flex items-center gap-1 min-w-0">
         <CallsignInput
           ref={callsignRef}
           value={form.callsign}
@@ -796,6 +806,8 @@ function FlatReportRow({ reports, repeaterId, onSubmit, onEdit, onDelete, editin
         <button type="submit" title="Rapport speichern (Enter)" className="bg-[#c8102e] hover:bg-[#a00d24] text-white px-2 py-0.5 rounded text-xs flex-shrink-0">
           + ↵
         </button>
+        </fieldset>
+        {error && <p role="alert" className="mt-1 text-xs font-semibold text-red-700">{error}</p>}
       </form>
     </div>
   );
